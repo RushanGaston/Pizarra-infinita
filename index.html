@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+    <meta name="theme-color" content="#2b2b2b" />
+    <link rel="icon" href="./icon.svg" />
+    <title>Pizarra infinita</title>
+  </head>
+  <body>
+    <header id="toolbar">
+      <button id="btn-boards" title="Pizarras">☰</button>
+      <span id="board-name"></span>
+      <div class="sep"></div>
+      <button data-tool="select" title="Seleccionar y mover">⬚</button>
+      <button data-tool="pen" title="Lápiz">✎</button>
+      <button data-tool="eraser" title="Borrador (borra trazos completos)">⌫</button>
+      <button data-tool="pan" title="Mover el lienzo">✋</button>
+      <button id="btn-ruler" title="Regla">📏</button>
+      <div class="sep"></div>
+      <div id="colors"></div>
+      <input id="size" type="range" min="1" max="24" value="4" title="Grosor" />
+      <div class="sep"></div>
+      <button id="btn-import" title="Cargar PDF o foto">＋📄</button>
+      <button id="btn-undo" title="Deshacer">↶</button>
+      <button id="btn-redo" title="Rehacer">↷</button>
+      <button id="btn-delete" title="Eliminar selección" disabled>🗑</button>
+      <div class="grow"></div>
+      <button id="btn-sync" title="Sincronizar con Google Drive">⟳ Drive</button>
+    </header>
+    <main id="stage"></main>
+    <aside id="drawer" hidden>
+      <div class="drawer-head">
+        <strong>Pizarras</strong>
+        <button id="btn-new">＋ Nueva</button>
+      </div>
+      <ul id="board-list"></ul>
+      <div class="drawer-foot">
+        <button id="btn-client-id">ID de cliente de Google…</button>
+        <small id="last-sync"></small>
+      </div>
+    </aside>
+    <input id="file" type="file" accept="application/pdf,image/*" multiple hidden />
+    <div id="toast" hidden></div>
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>
