@@ -104,6 +104,11 @@ export class BoardView {
 
   // ---------- Carga y renderizado ----------
 
+  /** true mientras el usuario está dibujando, moviendo o transformando algo. */
+  get busy(): boolean {
+    return this.pointers.size > 0 || this.mode !== null || Konva.isDragging() || this.tr.isTransforming();
+  }
+
   load(board: Board) {
     this.board = board;
     this.undoStack = [];

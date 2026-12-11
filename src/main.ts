@@ -2,7 +2,8 @@ import './style.css';
 import { registerSW } from 'virtual:pwa-register';
 import { BoardView, type Tool } from './board';
 import { getAsset, getBoard, kvGet, listBoards, putBoard } from './db';
-import { sync } from './drive';
+import { AuthError, hasValidToken, sync } from './drive';
+import { baseOf, merge3, sameContent } from './merge';
 import { importImage, importPdf, type Imported } from './importers';
 import type { Board } from './types';
 import { debounce, uid } from './util';
@@ -47,7 +48,10 @@ function loadImage(asset: string) {
 // ---------- Pizarra ----------
 const view = new BoardView($<HTMLDivElement>('#stage'), loadImage);
 const save = debounce((b: Board) => putBoard(b), 400);
-view.onChange = (b) => save(b);
+view.onChange = (b) => {
+  save(b);
+  localChanged();
+};
 const saveView = debounce(() => view.board && save(view.board), 800);
 const stageEl = $('#stage');
 view.onViewChange = (v) => {
@@ -62,6 +66,7 @@ document.addEventListener('visibilitychange', () => document.hidden && view.boar
 async function newBoard(name: string): Promise<Board> {
   const b: Board = { id: uid(), name, updatedAt: Date.now(), items: [] };
   await putBoard(b);
+  localChanged();
   return b;
 }
 
@@ -100,6 +105,7 @@ async function renderList() {
         cur.name = n;
         cur.updatedAt = Date.now();
         await putBoard(cur);
+        localChanged();
         if (cur === view.board) $('#board-name').textContent = n;
         renderList();
       };
@@ -108,6 +114,7 @@ async function renderList() {
         if (!confirm(`¿Eliminar "${b.name}"? No se puede deshacer.`)) return;
         // Se marca como eliminada (en vez de borrarla) para que la eliminación se sincronice.
         await putBoard({ id: b.id, name: b.name, updatedAt: Date.now(), deleted: true, items: [] });
+        localChanged();
         if (b.id === view.board.id) {
           const rest = await listBoards();
           await openBoard((rest[0] ?? (await newBoard('Pizarra 1'))).id);
@@ -206,6 +213,10 @@ fileEl.onchange = async () => {
 };
 
 // ---------- Google Drive ----------
+// Sincronización automática: al abrir la app, al volver la conexión, al volver a la app,
+// unos segundos después de cada cambio y cada 30 s mientras está abierta. Necesita un token de
+// Google vigente (~1 h); cuando vence, Google exige un toque para renovarlo (no se puede abrir
+// su ventana sin que el usuario toque algo), así que el botón muestra ⚠ hasta que se toque.
 function getClientId() {
   return localStorage.getItem('googleClientId') || import.meta.env.VITE_GOOGLE_CLIENT_ID || '';
 }
@@ -213,34 +224,135 @@ $('#btn-client-id').onclick = () => {
   const v = prompt('ID de cliente OAuth de Google (termina en .apps.googleusercontent.com)', getClientId())?.trim();
   if (v !== undefined) localStorage.setItem('googleClientId', v);
 };
-let syncing = false;
-$('#btn-sync').onclick = async () => {
-  if (syncing) return;
-  if (!navigator.onLine) return toast('Sin conexión: se sincroniza cuando haya internet.');
-  if (!getClientId()) {
-    toast('Falta configurar el ID de cliente de Google (menú ☰).', 4000);
+
+type SyncState = 'off' | 'idle' | 'pending' | 'syncing' | 'auth' | 'offline' | 'error';
+const SYNC_UI: Record<SyncState, [string, string]> = {
+  off: ['⟳ Drive', 'Sincronizar con Google Drive'],
+  idle: ['✓ Drive', 'Sincronizado con Google Drive'],
+  pending: ['● Drive', 'Hay cambios sin sincronizar'],
+  syncing: ['⟳ Drive', 'Sincronizando…'],
+  auth: ['⚠ Drive', 'La sesión de Google venció: tocá para reconectar y sincronizar'],
+  offline: ['⊘ Drive', 'Sin conexión: se sincroniza sola cuando vuelva internet'],
+  error: ['⚠ Drive', 'Error de sincronización: tocá para reintentar'],
+};
+const syncBtn = $<HTMLButtonElement>('#btn-sync');
+let syncState: SyncState = 'off';
+function setSyncState(st: SyncState, detail = '') {
+  syncState = st;
+  syncBtn.textContent = SYNC_UI[st][0];
+  syncBtn.title = SYNC_UI[st][1] + (detail ? `\n${detail}` : '');
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Aplica una versión de pizarra que vino de la sincronización, sin pisar lo que se dibujó mientras tanto. */
+async function applySynced(read: Board | undefined, next: Board) {
+  if (view.board?.id !== next.id) {
+    const cur = await getBoard(next.id);
+    const changed = cur && read && cur.updatedAt !== read.updatedAt;
+    const final = changed ? merge3(baseOf(read), cur, next).board : next;
+    final.view = cur?.view;
+    await putBoard(final);
+    if (changed) localChanged();
     return;
   }
+  while (view.busy) await sleep(200); // no recargar en medio de un trazo
+  const cur = view.board;
+  const changed = read && cur.updatedAt !== read.updatedAt;
+  const final = changed ? merge3(baseOf(read), cur, next).board : next;
+  final.view = { ...view.view };
+  if (sameContent(final, cur)) {
+    cur.updatedAt = final.updatedAt;
+    save.flush(cur);
+  } else if (final.deleted) {
+    await putBoard(final);
+    const rest = await listBoards();
+    await openBoard((rest[0] ?? (await newBoard('Pizarra 1'))).id);
+  } else {
+    save.flush(final); // también cancela un guardado pendiente de la versión anterior
+    view.load(final);
+    $('#board-name').textContent = final.name;
+  }
+  if (changed) localChanged();
+}
+
+let syncing = false;
+let syncAgain = false;
+let dirtySince = 0; // momento del primer cambio todavía no sincronizado (0 = ninguno)
+let syncTimer: number | undefined;
+
+function scheduleSync(ms: number) {
+  clearTimeout(syncTimer);
+  syncTimer = window.setTimeout(() => runSync(false), ms);
+}
+
+/** Se llama tras cada cambio local: sincroniza 8 s después del último cambio, o a lo sumo 60 s después del primero. */
+function localChanged() {
+  const now = Date.now();
+  if (!dirtySince) dirtySince = now;
+  if (syncState === 'idle') setSyncState('pending');
+  scheduleSync(Math.max(0, Math.min(8_000, dirtySince + 60_000 - now)));
+}
+
+async function runSync(interactive: boolean) {
+  if (!getClientId()) {
+    if (interactive) toast('Falta configurar el ID de cliente de Google (menú ☰).', 4000);
+    return setSyncState('off');
+  }
+  if (!navigator.onLine) {
+    if (interactive) toast('Sin conexión: se sincroniza cuando haya internet.');
+    return setSyncState('offline');
+  }
+  if (syncing) {
+    syncAgain = true;
+    return;
+  }
+  // Automática: solo si alguna vez se conectó a mano y hay un token vigente (no se puede abrir la ventana de Google sola).
+  if (!interactive && !localStorage.getItem('driveConnected')) return;
+  if (!interactive && !hasValidToken()) return setSyncState('auth');
+  if (!view.board) return;
   syncing = true;
+  clearTimeout(syncTimer);
+  dirtySince = 0;
+  setSyncState('syncing');
   save.flush(view.board);
   try {
-    const r = await sync(getClientId(), (s) => toast(s, 0));
-    imgCache.clear();
-    if (r.changedBoards.has(view.board.id)) {
-      const b = await getBoard(view.board.id);
-      if (b?.deleted) {
-        const rest = await listBoards();
-        await openBoard((rest[0] ?? (await newBoard('Pizarra 1'))).id);
-      } else await openBoard(view.board.id);
-    } else await openBoard(view.board.id);
-    toast(`Sincronizado: ${r.up} subidos, ${r.down} descargados`);
+    const r = await sync(getClientId(), { interactive, onStatus: interactive ? (s) => toast(s, 0) : () => {}, apply: applySynced });
+    localStorage.setItem('driveConnected', '1');
+    // Imágenes que recién llegaron y la pizarra abierta ya mostraba como recuadro gris.
+    if (r.newAssets.size && view.board.items.some((it) => it.type === 'image' && r.newAssets.has(it.asset))) {
+      while (view.busy) await sleep(200);
+      view.board.view = { ...view.view };
+      view.load(view.board);
+    }
+    if (r.conflicts) toast(`${r.conflicts} elemento(s) se modificaron en los dos dispositivos: se conservaron las dos versiones.`, 6000);
+    else if (interactive) toast(`Sincronizado: ${r.up} subidos, ${r.down} descargados`);
+    setSyncState(dirtySince ? 'pending' : 'idle');
+    if (!$('#drawer').hidden) renderList();
   } catch (err) {
-    console.error(err);
-    toast(`Error de sincronización: ${(err as Error).message}`, 6000);
+    if (err instanceof AuthError) {
+      setSyncState('auth');
+      if (interactive) toast('La sesión de Google venció: tocá ⚠ Drive otra vez.', 4000);
+    } else {
+      console.error(err);
+      setSyncState(navigator.onLine ? 'error' : 'offline', (err as Error).message);
+      if (interactive) toast(`Error de sincronización: ${(err as Error).message}`, 6000);
+    }
   } finally {
     syncing = false;
+    if (syncAgain) {
+      syncAgain = false;
+      scheduleSync(1000);
+    }
   }
-};
+}
+
+syncBtn.onclick = () => runSync(true);
+window.addEventListener('online', () => runSync(false));
+window.addEventListener('offline', () => setSyncState('offline'));
+// Al volver a la app se trae lo nuevo; al salir se intenta subir lo pendiente.
+document.addEventListener('visibilitychange', () => runSync(false));
+setInterval(() => !document.hidden && runSync(false), 30_000);
 
 // ---------- Inicio ----------
 (async () => {
@@ -250,4 +362,5 @@ $('#btn-sync').onclick = async () => {
   const last = localStorage.getItem('lastBoard');
   const start = boards.find((b) => b.id === last) ?? boards[0] ?? (await newBoard('Pizarra 1'));
   await openBoard(start.id);
+  runSync(false);
 })();
