@@ -80,6 +80,7 @@ export class BoardView {
   private redoStack: string[] = [];
   private lastRestyle = 0;
   private dragSnap: DragSnap | null = null;
+  private cancelingGesture = false;
   private guides = new Konva.Group({ listening: false });
 
   constructor(private el: HTMLDivElement, private loadImage: (asset: string) => Promise<CanvasImageSource | null>) {
@@ -117,10 +118,16 @@ export class BoardView {
       const additive = (e.evt as MouseEvent).shiftKey;
       this.select(additive ? (sel.includes(node) ? sel.filter((n) => n !== node) : [...sel, node]) : [node]);
     });
-    this.content.on('transformstart', () => this.pushUndo());
-    this.content.on('transformend', () => this.writeBack());
+    // El Transformer emite transformstart/transformend sin propagarlos a la capa: hay que escucharlos en él.
+    this.tr.on('transformstart', () => this.pushUndo());
+    this.tr.on('transformend', () => {
+      if (this.cancelingGesture) return;
+      this.writeBack();
+    });
     // Varios nodos disparan dragstart/dragend; se toma el primero y el último.
     this.content.on('dragstart', (e) => {
+      // Con dos dedos apoyados es zoom, no arrastre: se anula el arrastre que Konva haya empezado.
+      if (this.mode?.kind === 'pinch' || this.mode?.kind === 'rulerTwo') return this.cancelGesture();
       if (this.dragSnap) return;
       this.pushUndo();
       this.startDragSnap(e.target);
@@ -337,6 +344,35 @@ export class BoardView {
     this.el.dispatchEvent(new CustomEvent('selectionchange'));
   }
 
+  /**
+   * Anula un arrastre o una transformación en curso (p. ej. si se apoya un segundo dedo para hacer zoom):
+   * los elementos vuelven a lo que dice el modelo y se descarta el paso de deshacer que se había apilado.
+   */
+  private cancelGesture() {
+    const dragging = [...this.nodes.values()].filter((n) => n.isDragging());
+    const transforming = this.tr.isTransforming();
+    if (!dragging.length && !transforming) return;
+    this.cancelingGesture = true;
+    try {
+      if (dragging.length && this.dragSnap) this.undoStack.pop(); // el de dragstart
+      if (transforming) this.undoStack.pop(); // el de transformstart
+      this.endDragSnap();
+      for (const n of dragging) n.stopDrag();
+      if (this.tr.isDragging()) this.tr.stopDrag();
+      if (transforming) this.tr.stopTransform();
+      for (const n of [...dragging, ...this.tr.nodes()]) {
+        const it = this.board.items.find((i) => i.id === n.id());
+        if (!it) continue;
+        n.position({ x: it.x, y: it.y });
+        if (it.type === 'image') n.setAttrs({ width: it.w, height: it.h, rotation: it.rotation, scaleX: 1, scaleY: 1 });
+      }
+      this.tr.forceUpdate();
+      this.content.batchDraw();
+    } finally {
+      this.cancelingGesture = false;
+    }
+  }
+
   private writeBack(nodes: Konva.Node[] = this.tr.nodes()) {
     for (const n of nodes) {
       const it = this.board.items.find((i) => i.id === n.id());
@@ -395,6 +431,7 @@ export class BoardView {
         };
       } else {
         this.cancelDraw();
+        this.cancelGesture();
         this.mode = { kind: 'pinch', ids: [ida, idb], d0: Math.hypot(b.x - a.x, b.y - a.y), m0, v0: { ...this.view } };
       }
       return;
