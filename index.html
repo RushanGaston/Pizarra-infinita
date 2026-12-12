@@ -9,12 +9,16 @@
   </head>
   <body>
     <header id="toolbar">
+      <button id="tb-grip" title="Arrastrar para mover la barra">⠿</button>
       <button id="btn-boards" title="Pizarras">☰</button>
       <span id="board-name"></span>
       <div class="sep"></div>
-      <button data-tool="select" title="Seleccionar y mover">⬚</button>
+      <button data-tool="select" title="Selección rectangular">⬚</button>
+      <button data-tool="lasso" title="Selección libre (lazo)">➰</button>
       <button data-tool="pen" title="Lápiz">✎</button>
+      <button data-tool="highlighter" title="Resaltador">🖍</button>
       <button data-tool="eraser" title="Borrador (borra trazos completos)">⌫</button>
+      <button data-tool="eraserPartial" title="Borrador parcial (borra solo la parte que tocás)">🧽</button>
       <button data-tool="pan" title="Mover el lienzo">✋</button>
       <button id="btn-ruler" title="Regla">📏</button>
       <div class="sep"></div>
@@ -22,12 +26,19 @@
       <input id="size" type="range" min="1" max="24" value="4" title="Grosor" />
       <div class="sep"></div>
       <button id="btn-import" title="Cargar PDF o foto">＋📄</button>
+      <button id="btn-paste" title="Pegar imagen del portapapeles">📋</button>
+      <button id="btn-copy" title="Copiar imagen u hoja de PDF seleccionada" disabled>⧉</button>
+      <button id="btn-crop" title="Recortar imagen (forma libre)" disabled>✂</button>
+      <button id="btn-perspective" title="Enderezar perspectiva (marcar 4 esquinas)" disabled>⬒</button>
       <button id="btn-undo" title="Deshacer">↶</button>
       <button id="btn-redo" title="Rehacer">↷</button>
       <button id="btn-delete" title="Eliminar selección" disabled>🗑</button>
-      <div class="grow"></div>
+      <div class="sep"></div>
       <button id="btn-sync" title="Sincronizar con Google Drive">⟳ Drive</button>
+      <button id="tb-orient" title="Barra horizontal / vertical">⇅</button>
+      <button id="tb-hide" title="Ocultar la barra">▾</button>
     </header>
+    <button id="tb-show" title="Mostrar la barra de herramientas" hidden>🛠</button>
     <main id="stage"></main>
     <aside id="drawer" hidden>
       <div class="drawer-head">

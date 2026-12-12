@@ -173,7 +173,14 @@ export interface SyncOptions {
    * quien la aplica debe fusionar esos cambios nuevos encima (merge3(baseOf(read), actual, next)).
    */
   apply: (read: Board | undefined, next: Board) => Promise<void>;
+  /**
+   * Primera sincronización de este dispositivo: descarta la pizarra vacía que la app creó sola al arrancar,
+   * para que no quede una "Pizarra 1" duplicada. Devuelve false si ya no está vacía (no se descarta).
+   */
+  discardEmpty: (id: string) => Promise<boolean>;
 }
+
+const DEFAULT_NAME = 'Pizarra 1';
 
 export interface SyncResult {
   up: number;
@@ -214,6 +221,17 @@ export async function sync(clientId: string, opt: SyncOptions): Promise<SyncResu
   // 2) Pizarras. Se compara cada lado contra la base para saber quién cambió.
   const pending: { read: Board | undefined; next: Board }[] = [];
   const local = new Map((await listBoards(true)).map((b) => [b.id, b]));
+
+  // Primera vez que este dispositivo sincroniza y Drive ya tiene pizarras: la "Pizarra 1" vacía
+  // creada automáticamente al abrir la app no se sube (sería un duplicado vacío). Solo si está vacía.
+  const firstSync = (await kvGet<number>('lastSync')) === undefined;
+  if (firstSync && rBoards.size > 0) {
+    for (const b of [...local.values()]) {
+      if (b.name === DEFAULT_NAME && !b.deleted && b.items.length === 0 && !rBoards.has(b.id) && (await opt.discardEmpty(b.id))) {
+        local.delete(b.id);
+      }
+    }
+  }
   for (const id of new Set([...local.keys(), ...rBoards.keys()])) {
     const l = local.get(id);
     const r = rBoards.get(id);

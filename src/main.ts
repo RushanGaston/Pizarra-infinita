@@ -1,11 +1,13 @@
 import './style.css';
 import { registerSW } from 'virtual:pwa-register';
 import { BoardView, type Tool } from './board';
-import { getAsset, getBoard, kvGet, listBoards, putBoard } from './db';
+import { deleteBoard, getAsset, getBoard, kvGet, listBoards, putBoard } from './db';
 import { AuthError, hasValidToken, sync } from './drive';
+import { assetToPng, editImage, type EditMode } from './imageedit';
 import { baseOf, merge3, sameContent } from './merge';
 import { importImage, importPdf, type Imported } from './importers';
 import type { Board } from './types';
+import { initToolbar, placeNearToolbar } from './toolbar';
 import { debounce, uid } from './util';
 
 registerSW({ immediate: true });
@@ -14,6 +16,7 @@ navigator.storage?.persist?.();
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
 const COLORS = ['#1a1a1a', '#d62b2b', '#2b6fd6', '#1f9d55'];
+const HL_COLORS = ['#ffe600', '#7cf06b', '#ff7ac8', '#6ed3ff'];
 
 // ---------- Avisos ----------
 let toastTimer: number | undefined;
@@ -71,7 +74,8 @@ async function newBoard(name: string): Promise<Board> {
 }
 
 async function openBoard(id: string) {
-  if (view.board) save.flush(view.board);
+  // No volver a guardar la pizarra vacía que la sincronización acaba de descartar.
+  if (view.board && !(view.board.id === discardedId && !view.board.items.length)) save.flush(view.board);
   const b = await getBoard(id);
   if (!b || b.deleted) return;
   view.load(b);
@@ -129,33 +133,66 @@ async function renderList() {
 }
 
 // ---------- Barra de herramientas ----------
-function setTool(t: Tool) {
-  view.setTool(t);
-  document.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((b) => b.classList.toggle('active', b.dataset.tool === t));
-}
-document.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((b) => (b.onclick = () => setTool(b.dataset.tool as Tool)));
+initToolbar();
+
+// Color y grosor propios del lápiz y del resaltador.
+const styles = {
+  pen: { color: COLORS[0], size: 4 },
+  highlighter: { color: HL_COLORS[0], size: 18 },
+};
+const styleKey = () => (view.tool === 'highlighter' ? 'highlighter' : 'pen');
 
 const colorsEl = $('#colors');
-function setColor(c: string) {
-  view.color = c;
-  colorsEl.querySelectorAll('.swatch').forEach((s) => s.classList.toggle('active', (s as HTMLElement).dataset.c === c));
-}
-for (const c of COLORS) {
-  const s = document.createElement('button');
-  s.className = 'swatch';
-  s.dataset.c = c;
-  s.style.background = c;
-  s.onclick = () => setColor(c);
-  colorsEl.append(s);
-}
+const sizeEl = $<HTMLInputElement>('#size');
 const picker = document.createElement('input');
 picker.type = 'color';
 picker.title = 'Otro color';
-picker.oninput = () => setColor(picker.value);
-colorsEl.append(picker);
 
-const sizeEl = $<HTMLInputElement>('#size');
-sizeEl.oninput = () => (view.size = Number(sizeEl.value));
+/** Muestra la paleta y el grosor que corresponden: los de la herramienta, o los de los trazos seleccionados. */
+function refreshStyleUI() {
+  const sel = view.selectedStrokes;
+  const hl = view.tool === 'highlighter' || (sel.length > 0 && sel.every((s) => s.highlight));
+  const cur = sel.length ? { color: sel[0].color, size: sel[0].size } : styles[styleKey()];
+  sizeEl.max = hl || sel.some((s) => s.highlight) ? '60' : '24';
+  sizeEl.value = String(cur.size);
+  const swatches = (hl ? HL_COLORS : COLORS).map((c) => {
+    const s = document.createElement('button');
+    s.className = 'swatch';
+    s.style.background = c;
+    s.classList.toggle('active', c === cur.color);
+    s.onclick = () => setColor(c);
+    return s;
+  });
+  colorsEl.replaceChildren(...swatches, picker);
+}
+
+function setColor(c: string) {
+  if (view.selectedStrokes.length) view.restyleSelected({ color: c });
+  else {
+    styles[styleKey()].color = c;
+    view.color = c;
+  }
+  refreshStyleUI();
+}
+picker.oninput = () => setColor(picker.value);
+
+sizeEl.oninput = () => {
+  const v = Number(sizeEl.value);
+  if (view.selectedStrokes.length) view.restyleSelected({ size: v });
+  else {
+    styles[styleKey()].size = v;
+    view.size = v;
+  }
+};
+
+function setTool(t: Tool) {
+  view.setTool(t);
+  view.color = styles[styleKey()].color;
+  view.size = styles[styleKey()].size;
+  document.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((b) => b.classList.toggle('active', b.dataset.tool === t));
+  refreshStyleUI();
+}
+document.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((b) => (b.onclick = () => setTool(b.dataset.tool as Tool)));
 
 $('#btn-ruler').onclick = () => {
   view.ruler.setVisible(!view.ruler.visible);
@@ -164,10 +201,14 @@ $('#btn-ruler').onclick = () => {
 $('#btn-undo').onclick = () => view.undo();
 $('#btn-redo').onclick = () => view.redo();
 $('#btn-delete').onclick = () => view.deleteSelected();
-$('#stage').addEventListener('selectionchange', () => ($<HTMLButtonElement>('#btn-delete').disabled = !view.hasSelection));
+$('#stage').addEventListener('selectionchange', () => {
+  $<HTMLButtonElement>('#btn-delete').disabled = !view.hasSelection;
+  refreshStyleUI();
+});
 $('#btn-boards').onclick = () => {
   const d = $('#drawer');
   d.hidden = !d.hidden;
+  placeNearToolbar(d);
   if (!d.hidden) renderList();
 };
 $('#btn-new').onclick = async () => {
@@ -192,9 +233,14 @@ document.addEventListener('keydown', (e) => {
 // ---------- Importar ----------
 const fileEl = $<HTMLInputElement>('#file');
 $('#btn-import').onclick = () => fileEl.click();
-fileEl.onchange = async () => {
+fileEl.onchange = () => {
   const files = [...(fileEl.files ?? [])];
   fileEl.value = '';
+  importFiles(files);
+};
+
+/** Importa PDFs y fotos. `at`: punto de pantalla (relativo a #stage) donde ubicarlos; si no, el centro. */
+async function importFiles(files: File[], at?: { x: number; y: number }) {
   const all: Imported[] = [];
   try {
     for (const f of files) {
@@ -204,13 +250,97 @@ fileEl.onchange = async () => {
         all.push(await importImage(f));
       }
     }
-    view.addImages(all);
+    if (!all.length) return toast('Solo se pueden cargar PDFs o imágenes.');
+    view.addImages(all, at);
     toast(`Cargado: ${all.length} ${all.length === 1 ? 'elemento' : 'elementos'}`);
   } catch (err) {
     console.error(err);
     toast(`Error al cargar: ${(err as Error).message}`, 5000);
   }
+}
+
+// Arrastrar y soltar archivos (PC).
+const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes('Files');
+let dragDepth = 0;
+window.addEventListener('dragenter', (e) => {
+  if (!hasFiles(e)) return;
+  dragDepth++;
+  document.body.classList.add('dropping');
+});
+window.addEventListener('dragleave', (e) => {
+  if (hasFiles(e) && --dragDepth <= 0) {
+    dragDepth = 0;
+    document.body.classList.remove('dropping');
+  }
+});
+window.addEventListener('dragover', (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  e.dataTransfer!.dropEffect = 'copy';
+});
+window.addEventListener('drop', (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  document.body.classList.remove('dropping');
+  const r = stageEl.getBoundingClientRect();
+  const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+  importFiles([...e.dataTransfer!.files], inside ? { x: e.clientX - r.left, y: e.clientY - r.top } : undefined);
+});
+
+// ---------- Edición de imágenes ----------
+const imgButtons = ['#btn-crop', '#btn-perspective', '#btn-copy'];
+const updateImgButtons = () => imgButtons.forEach((s) => ($<HTMLButtonElement>(s).disabled = !view.selectedImage));
+$('#stage').addEventListener('selectionchange', updateImgButtons);
+updateImgButtons();
+
+async function runEdit(mode: EditMode) {
+  const it = view.selectedImage;
+  if (!it) return;
+  try {
+    const r = await editImage(it, mode);
+    if (r) view.updateImage(it.id, r);
+  } catch (err) {
+    console.error(err);
+    toast(`No se pudo editar: ${(err as Error).message}`, 5000);
+  }
+}
+$('#btn-crop').onclick = () => runEdit('crop');
+$('#btn-perspective').onclick = () => runEdit('perspective');
+
+// Copiar una imagen (p. ej. una hoja de un PDF) al portapapeles como PNG, y pegar imágenes del portapapeles.
+$('#btn-copy').onclick = async () => {
+  const it = view.selectedImage;
+  if (!it) return;
+  try {
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': assetToPng(it.asset) })]);
+    toast('Imagen copiada');
+  } catch (err) {
+    console.error(err);
+    toast(`No se pudo copiar: ${(err as Error).message}`, 5000);
+  }
 };
+$('#btn-paste').onclick = async () => {
+  try {
+    const files: File[] = [];
+    for (const ci of await navigator.clipboard.read()) {
+      const t = ci.types.find((x) => x.startsWith('image/'));
+      if (t) files.push(new File([await ci.getType(t)], 'pegado', { type: t }));
+    }
+    if (!files.length) return toast('No hay ninguna imagen en el portapapeles.');
+    importFiles(files);
+  } catch (err) {
+    console.error(err);
+    toast(`No se pudo pegar: ${(err as Error).message}`, 5000);
+  }
+};
+document.addEventListener('paste', (e) => {
+  if ((e.target as HTMLElement).tagName === 'INPUT') return;
+  const files = [...(e.clipboardData?.files ?? [])].filter((f) => f.type.startsWith('image/') || f.type === 'application/pdf');
+  if (!files.length) return;
+  e.preventDefault();
+  importFiles(files);
+});
 
 // ---------- Google Drive ----------
 // Sincronización automática: al abrir la app, al volver la conexión, al volver a la app,
@@ -276,6 +406,25 @@ async function applySynced(read: Board | undefined, next: Board) {
   if (changed) localChanged();
 }
 
+/** Descarta la pizarra vacía autocreada (primera sincronización). No la toca si ya tiene algo. */
+async function discardEmpty(id: string): Promise<boolean> {
+  if (view.board?.id === id) {
+    while (view.busy) await sleep(200);
+    if (view.board.items.length) return false;
+  }
+  const b = await getBoard(id);
+  if (!b || b.items.length) return false;
+  if (view.board?.id === id) {
+    save.cancel();
+    pendingSwitch = true;
+    discardedId = id; // se abre otra pizarra al terminar, cuando ya bajaron las de Drive
+  }
+  await deleteBoard(id);
+  return true;
+}
+let pendingSwitch = false;
+let discardedId = '';
+
 let syncing = false;
 let syncAgain = false;
 let dirtySince = 0; // momento del primer cambio todavía no sincronizado (0 = ninguno)
@@ -317,8 +466,13 @@ async function runSync(interactive: boolean) {
   setSyncState('syncing');
   save.flush(view.board);
   try {
-    const r = await sync(getClientId(), { interactive, onStatus: interactive ? (s) => toast(s, 0) : () => {}, apply: applySynced });
+    const r = await sync(getClientId(), { interactive, onStatus: interactive ? (s) => toast(s, 0) : () => {}, apply: applySynced, discardEmpty });
     localStorage.setItem('driveConnected', '1');
+    if (pendingSwitch) {
+      pendingSwitch = false;
+      const rest = (await listBoards()).sort((a, b) => b.updatedAt - a.updatedAt);
+      await openBoard((rest[0] ?? (await newBoard('Pizarra 1'))).id);
+    }
     // Imágenes que recién llegaron y la pizarra abierta ya mostraba como recuadro gris.
     if (r.newAssets.size && view.board.items.some((it) => it.type === 'image' && r.newAssets.has(it.asset))) {
       while (view.busy) await sleep(200);
@@ -357,7 +511,6 @@ setInterval(() => !document.hidden && runSync(false), 30_000);
 // ---------- Inicio ----------
 (async () => {
   setTool('pen');
-  setColor(COLORS[0]);
   const boards = await listBoards();
   const last = localStorage.getItem('lastBoard');
   const start = boards.find((b) => b.id === last) ?? boards[0] ?? (await newBoard('Pizarra 1'));

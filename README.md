@@ -10,6 +10,7 @@ Pizarra infinita para apuntes, local-first. Es una PWA: funciona offline una vez
 - Herramienta Seleccionar: tocar un elemento o encerrar varios en un recuadro (con lápiz o mouse) para moverlos. Una imagen sola también se puede redimensionar y rotar.
 - Regla: se mueve arrastrándola, se rota con dos dedos o con el círculo azul, y muestra el ángulo (con ajuste a 0°/90°). Un trazo que empieza junto a un borde largo sale recto sobre ese borde.
 - Sincronización con Google Drive. La primera vez se conecta con el botón "Drive"; después es automática: al abrir la app, al volver internet, al volver a la app, unos segundos después de cada cambio y cada 30 s. El botón muestra el estado: ✓ sincronizado, ● cambios pendientes, ⊘ sin conexión, ⚠ hay que tocarlo (la sesión de Google dura ~1 h y renovarla exige un toque).
+- En la primera sincronización de un dispositivo, la "Pizarra 1" vacía que la app crea sola se descarta si en Drive ya hay pizarras (solo si está vacía).
 - Conflictos: si una pizarra se editó en los dos dispositivos, se fusiona por elemento. Si el mismo trazo/imagen se modificó en ambos, se conservan las dos versiones.
 
 ## Desarrollo
