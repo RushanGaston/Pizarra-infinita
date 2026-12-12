@@ -3,6 +3,7 @@ import { registerSW } from 'virtual:pwa-register';
 import { BoardView, type Tool } from './board';
 import { getAsset, getBoard, kvGet, listBoards, putBoard } from './db';
 import { sync } from './drive';
+import { assetToPng, editImage, type EditMode } from './imageedit';
 import { importImage, importPdf, type Imported } from './importers';
 import type { Board } from './types';
 import { debounce, uid } from './util';
@@ -185,9 +186,14 @@ document.addEventListener('keydown', (e) => {
 // ---------- Importar ----------
 const fileEl = $<HTMLInputElement>('#file');
 $('#btn-import').onclick = () => fileEl.click();
-fileEl.onchange = async () => {
+fileEl.onchange = () => {
   const files = [...(fileEl.files ?? [])];
   fileEl.value = '';
+  importFiles(files);
+};
+
+/** Importa PDFs y fotos. `at`: punto de pantalla (relativo a #stage) donde ubicarlos; si no, el centro. */
+async function importFiles(files: File[], at?: { x: number; y: number }) {
   const all: Imported[] = [];
   try {
     for (const f of files) {
@@ -197,13 +203,97 @@ fileEl.onchange = async () => {
         all.push(await importImage(f));
       }
     }
-    view.addImages(all);
+    if (!all.length) return toast('Solo se pueden cargar PDFs o imágenes.');
+    view.addImages(all, at);
     toast(`Cargado: ${all.length} ${all.length === 1 ? 'elemento' : 'elementos'}`);
   } catch (err) {
     console.error(err);
     toast(`Error al cargar: ${(err as Error).message}`, 5000);
   }
+}
+
+// Arrastrar y soltar archivos (PC).
+const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes('Files');
+let dragDepth = 0;
+window.addEventListener('dragenter', (e) => {
+  if (!hasFiles(e)) return;
+  dragDepth++;
+  document.body.classList.add('dropping');
+});
+window.addEventListener('dragleave', (e) => {
+  if (hasFiles(e) && --dragDepth <= 0) {
+    dragDepth = 0;
+    document.body.classList.remove('dropping');
+  }
+});
+window.addEventListener('dragover', (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  e.dataTransfer!.dropEffect = 'copy';
+});
+window.addEventListener('drop', (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  document.body.classList.remove('dropping');
+  const r = stageEl.getBoundingClientRect();
+  const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+  importFiles([...e.dataTransfer!.files], inside ? { x: e.clientX - r.left, y: e.clientY - r.top } : undefined);
+});
+
+// ---------- Edición de imágenes ----------
+const imgButtons = ['#btn-crop', '#btn-perspective', '#btn-copy'];
+const updateImgButtons = () => imgButtons.forEach((s) => ($<HTMLButtonElement>(s).disabled = !view.selectedImage));
+$('#stage').addEventListener('selectionchange', updateImgButtons);
+updateImgButtons();
+
+async function runEdit(mode: EditMode) {
+  const it = view.selectedImage;
+  if (!it) return;
+  try {
+    const r = await editImage(it, mode);
+    if (r) view.updateImage(it.id, r);
+  } catch (err) {
+    console.error(err);
+    toast(`No se pudo editar: ${(err as Error).message}`, 5000);
+  }
+}
+$('#btn-crop').onclick = () => runEdit('crop');
+$('#btn-perspective').onclick = () => runEdit('perspective');
+
+// Copiar una imagen (p. ej. una hoja de un PDF) al portapapeles como PNG, y pegar imágenes del portapapeles.
+$('#btn-copy').onclick = async () => {
+  const it = view.selectedImage;
+  if (!it) return;
+  try {
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': assetToPng(it.asset) })]);
+    toast('Imagen copiada');
+  } catch (err) {
+    console.error(err);
+    toast(`No se pudo copiar: ${(err as Error).message}`, 5000);
+  }
 };
+$('#btn-paste').onclick = async () => {
+  try {
+    const files: File[] = [];
+    for (const ci of await navigator.clipboard.read()) {
+      const t = ci.types.find((x) => x.startsWith('image/'));
+      if (t) files.push(new File([await ci.getType(t)], 'pegado', { type: t }));
+    }
+    if (!files.length) return toast('No hay ninguna imagen en el portapapeles.');
+    importFiles(files);
+  } catch (err) {
+    console.error(err);
+    toast(`No se pudo pegar: ${(err as Error).message}`, 5000);
+  }
+};
+document.addEventListener('paste', (e) => {
+  if ((e.target as HTMLElement).tagName === 'INPUT') return;
+  const files = [...(e.clipboardData?.files ?? [])].filter((f) => f.type.startsWith('image/') || f.type === 'application/pdf');
+  if (!files.length) return;
+  e.preventDefault();
+  importFiles(files);
+});
 
 // ---------- Google Drive ----------
 function getClientId() {
