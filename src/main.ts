@@ -6,7 +6,7 @@ import { AuthError, hasValidToken, sync } from './drive';
 import { assetToPng, editImage, type EditMode } from './imageedit';
 import { baseOf, merge3, sameContent } from './merge';
 import { importImage, importPdf, type Imported } from './importers';
-import type { Board } from './types';
+import type { Board, Item } from './types';
 import { initToolbar, placeNearToolbar } from './toolbar';
 import { debounce, uid } from './util';
 
@@ -200,9 +200,27 @@ $('#btn-ruler').onclick = () => {
 };
 $('#btn-undo').onclick = () => view.undo();
 $('#btn-redo').onclick = () => view.redo();
-$('#btn-delete').onclick = () => view.deleteSelected();
+function deleteSel() {
+  if (view.selectionLocked) return toast('Está bloqueado: desbloquealo (🔓) para eliminarlo.');
+  view.deleteSelected();
+}
+$('#btn-delete').onclick = deleteSel;
+const lockBtn = $<HTMLButtonElement>('#btn-lock');
+function updateLockBtn() {
+  const locked = view.selectionLocked;
+  lockBtn.disabled = !view.hasSelection;
+  lockBtn.textContent = locked ? '🔓' : '🔒';
+  lockBtn.title = locked ? 'Desbloquear selección' : 'Bloquear selección (no se puede mover, borrar ni modificar)';
+}
+lockBtn.onclick = () => {
+  view.toggleLockSelected();
+  updateLockBtn();
+  toast(view.selectionLocked ? 'Bloqueado' : 'Desbloqueado');
+};
 $('#stage').addEventListener('selectionchange', () => {
-  $<HTMLButtonElement>('#btn-delete').disabled = !view.hasSelection;
+  $<HTMLButtonElement>('#btn-delete').disabled = !view.hasSelection || view.selectionLocked;
+  $<HTMLButtonElement>('#btn-copy').disabled = !view.hasSelection;
+  updateLockBtn();
   refreshStyleUI();
 });
 $('#btn-boards').onclick = () => {
@@ -227,7 +245,10 @@ document.addEventListener('keydown', (e) => {
   } else if ((e.ctrlKey || e.metaKey) && k === 'y') {
     e.preventDefault();
     view.redo();
-  } else if (k === 'delete' || k === 'backspace') view.deleteSelected();
+  } else if ((e.ctrlKey || e.metaKey) && k === 'c' && view.hasSelection) {
+    e.preventDefault();
+    copySel();
+  } else if (k === 'delete' || k === 'backspace') deleteSel();
 });
 
 // ---------- Importar ----------
@@ -289,7 +310,7 @@ window.addEventListener('drop', (e) => {
 });
 
 // ---------- Edición de imágenes ----------
-const imgButtons = ['#btn-crop', '#btn-perspective', '#btn-copy'];
+const imgButtons = ['#btn-crop', '#btn-crop-rect', '#btn-perspective'];
 const updateImgButtons = () => imgButtons.forEach((s) => ($<HTMLButtonElement>(s).disabled = !view.selectedImage));
 $('#stage').addEventListener('selectionchange', updateImgButtons);
 updateImgButtons();
@@ -306,37 +327,65 @@ async function runEdit(mode: EditMode) {
   }
 }
 $('#btn-crop').onclick = () => runEdit('crop');
+$('#btn-crop-rect').onclick = () => runEdit('rect');
 $('#btn-perspective').onclick = () => runEdit('perspective');
 
-// Copiar una imagen (p. ej. una hoja de un PDF) al portapapeles como PNG, y pegar imágenes del portapapeles.
-$('#btn-copy').onclick = async () => {
-  const it = view.selectedImage;
-  if (!it) return;
+// ---------- Copiar y pegar ----------
+// La copia de dibujos/imágenes se guarda acá (sirve entre pizarras). Al portapapeles del sistema va
+// una marca de texto con la clave de la copia y, si es una sola imagen, también la imagen como PNG
+// (para pegarla en otra app). Al pegar: si el portapapeles tiene la marca, se pega la copia interna;
+// si tiene una imagen de otro lado, se importa.
+let clip: { items: Item[]; key: string; n: number } | null = null;
+
+async function copySel() {
+  const items = view.copySelection();
+  if (!items.length) return;
+  clip = { items, key: uid(), n: 0 };
+  toast(items.length === 1 ? 'Copiado' : `Copiados: ${items.length} elementos`);
   try {
-    await navigator.clipboard.write([new ClipboardItem({ 'image/png': assetToPng(it.asset) })]);
-    toast('Imagen copiada');
-  } catch (err) {
-    console.error(err);
-    toast(`No se pudo copiar: ${(err as Error).message}`, 5000);
+    const data: Record<string, Blob | Promise<Blob>> = {
+      'text/plain': new Blob([`Pizarra infinita · copia ${clip.key}`], { type: 'text/plain' }),
+    };
+    if (items.length === 1 && items[0].type === 'image') data['image/png'] = assetToPng(items[0].asset);
+    await navigator.clipboard.write([new ClipboardItem(data)]);
+  } catch {
+    /* sin acceso al portapapeles del sistema: igual queda la copia interna */
   }
-};
+}
+
+function pasteClip() {
+  if (!clip) return;
+  clip.n++;
+  const nodes = view.pasteItems(clip.items, clip.n);
+  if (view.tool !== 'select' && view.tool !== 'lasso') setTool('select');
+  view.selectNodes(nodes);
+}
+
+$('#btn-copy').onclick = copySel;
 $('#btn-paste').onclick = async () => {
+  const files: File[] = [];
+  let mine = false;
   try {
-    const files: File[] = [];
     for (const ci of await navigator.clipboard.read()) {
+      if (clip && ci.types.includes('text/plain') && (await (await ci.getType('text/plain')).text()).includes(clip.key)) mine = true;
       const t = ci.types.find((x) => x.startsWith('image/'));
       if (t) files.push(new File([await ci.getType(t)], 'pegado', { type: t }));
     }
-    if (!files.length) return toast('No hay ninguna imagen en el portapapeles.');
-    importFiles(files);
-  } catch (err) {
-    console.error(err);
-    toast(`No se pudo pegar: ${(err as Error).message}`, 5000);
+  } catch {
+    /* sin permiso para leer el portapapeles: se usa la copia interna */
   }
+  if (mine || (!files.length && clip)) return pasteClip();
+  if (files.length) return importFiles(files);
+  toast('No hay nada para pegar.');
 };
 document.addEventListener('paste', (e) => {
   if ((e.target as HTMLElement).tagName === 'INPUT') return;
+  const text = e.clipboardData?.getData('text/plain') ?? '';
   const files = [...(e.clipboardData?.files ?? [])].filter((f) => f.type.startsWith('image/') || f.type === 'application/pdf');
+  if (clip && (text.includes(clip.key) || (!text && !files.length))) {
+    e.preventDefault();
+    return pasteClip();
+  }
   if (!files.length) return;
   e.preventDefault();
   importFiles(files);
