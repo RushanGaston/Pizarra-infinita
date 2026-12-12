@@ -328,6 +328,8 @@ async function runEdit(mode: EditMode) {
 }
 $('#btn-crop').onclick = () => runEdit('crop');
 $('#btn-crop-rect').onclick = () => runEdit('rect');
+// Doble clic/toque sobre una imagen: recorte rectangular.
+$('#stage').addEventListener('imagedouble', () => runEdit('rect'));
 $('#btn-perspective').onclick = () => runEdit('perspective');
 
 // ---------- Copiar y pegar ----------
