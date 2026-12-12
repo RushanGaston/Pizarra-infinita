@@ -261,7 +261,7 @@ export class BoardView {
     this.renderAll();
     this.commit();
     const n = this.nodes.get(id);
-    if (n && this.tool === 'select') this.select([n]);
+    if (n && this.selecting) this.select([n]);
   }
 
   get hasSelection() {
@@ -367,7 +367,7 @@ export class BoardView {
     if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
     this.pointers.set(e.pointerId, { ...p, type: e.pointerType });
     // Sobre un elemento con Seleccionar no se captura el puntero: si no, Konva no recibe el pointerup y no dispara 'click'/'tap'.
-    const onItem = this.tool === 'select' && this.stage.getIntersection(p)?.getLayer() === this.content;
+    const onItem = this.selecting && this.stage.getIntersection(p)?.getLayer() === this.content;
     if (!onItem) {
       try {
         this.el.setPointerCapture(e.pointerId);
