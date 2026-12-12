@@ -11,6 +11,7 @@ export function debounce<T extends unknown[]>(fn: (...a: T) => void, ms: number)
     clearTimeout(t);
     t = window.setTimeout(() => fn(...a), ms);
   };
+  d.cancel = () => clearTimeout(t);
   d.flush = (...a: T) => {
     clearTimeout(t);
     fn(...a);

@@ -34,6 +34,10 @@ export async function putBoard(b: Board) {
   await (await dbp).put('boards', structuredClone(b));
 }
 
+export async function deleteBoard(id: string) {
+  await (await dbp).delete('boards', id);
+}
+
 /** Guarda el archivo y devuelve su hash (id). Si ya existe no lo duplica. */
 export async function putAsset(blob: Blob): Promise<string> {
   const id = await sha256Hex(blob);
