@@ -14,6 +14,8 @@ export interface Stroke {
   straight?: boolean;
   /** true si es un trazo de resaltador (semitransparente, ancho constante) */
   highlight?: boolean;
+  /** true si está bloqueado (no se puede mover, borrar ni modificar) */
+  locked?: boolean;
 }
 
 export interface ImageItem {
@@ -26,6 +28,8 @@ export interface ImageItem {
   w: number;
   h: number;
   rotation: number;
+  /** true si está bloqueada (no se puede mover, redimensionar, recortar ni borrar) */
+  locked?: boolean;
 }
 
 export type Item = Stroke | ImageItem;
