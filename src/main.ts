@@ -6,6 +6,7 @@ import { sync } from './drive';
 import { assetToPng, editImage, type EditMode } from './imageedit';
 import { importImage, importPdf, type Imported } from './importers';
 import type { Board } from './types';
+import { initToolbar, placeNearToolbar } from './toolbar';
 import { debounce, uid } from './util';
 
 registerSW({ immediate: true });
@@ -14,6 +15,7 @@ navigator.storage?.persist?.();
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
 const COLORS = ['#1a1a1a', '#d62b2b', '#2b6fd6', '#1f9d55'];
+const HL_COLORS = ['#ffe600', '#7cf06b', '#ff7ac8', '#6ed3ff'];
 
 // ---------- Avisos ----------
 let toastTimer: number | undefined;
@@ -123,33 +125,66 @@ async function renderList() {
 }
 
 // ---------- Barra de herramientas ----------
-function setTool(t: Tool) {
-  view.setTool(t);
-  document.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((b) => b.classList.toggle('active', b.dataset.tool === t));
-}
-document.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((b) => (b.onclick = () => setTool(b.dataset.tool as Tool)));
+initToolbar();
+
+// Color y grosor propios del lápiz y del resaltador.
+const styles = {
+  pen: { color: COLORS[0], size: 4 },
+  highlighter: { color: HL_COLORS[0], size: 18 },
+};
+const styleKey = () => (view.tool === 'highlighter' ? 'highlighter' : 'pen');
 
 const colorsEl = $('#colors');
-function setColor(c: string) {
-  view.color = c;
-  colorsEl.querySelectorAll('.swatch').forEach((s) => s.classList.toggle('active', (s as HTMLElement).dataset.c === c));
-}
-for (const c of COLORS) {
-  const s = document.createElement('button');
-  s.className = 'swatch';
-  s.dataset.c = c;
-  s.style.background = c;
-  s.onclick = () => setColor(c);
-  colorsEl.append(s);
-}
+const sizeEl = $<HTMLInputElement>('#size');
 const picker = document.createElement('input');
 picker.type = 'color';
 picker.title = 'Otro color';
-picker.oninput = () => setColor(picker.value);
-colorsEl.append(picker);
 
-const sizeEl = $<HTMLInputElement>('#size');
-sizeEl.oninput = () => (view.size = Number(sizeEl.value));
+/** Muestra la paleta y el grosor que corresponden: los de la herramienta, o los de los trazos seleccionados. */
+function refreshStyleUI() {
+  const sel = view.selectedStrokes;
+  const hl = view.tool === 'highlighter' || (sel.length > 0 && sel.every((s) => s.highlight));
+  const cur = sel.length ? { color: sel[0].color, size: sel[0].size } : styles[styleKey()];
+  sizeEl.max = hl || sel.some((s) => s.highlight) ? '60' : '24';
+  sizeEl.value = String(cur.size);
+  const swatches = (hl ? HL_COLORS : COLORS).map((c) => {
+    const s = document.createElement('button');
+    s.className = 'swatch';
+    s.style.background = c;
+    s.classList.toggle('active', c === cur.color);
+    s.onclick = () => setColor(c);
+    return s;
+  });
+  colorsEl.replaceChildren(...swatches, picker);
+}
+
+function setColor(c: string) {
+  if (view.selectedStrokes.length) view.restyleSelected({ color: c });
+  else {
+    styles[styleKey()].color = c;
+    view.color = c;
+  }
+  refreshStyleUI();
+}
+picker.oninput = () => setColor(picker.value);
+
+sizeEl.oninput = () => {
+  const v = Number(sizeEl.value);
+  if (view.selectedStrokes.length) view.restyleSelected({ size: v });
+  else {
+    styles[styleKey()].size = v;
+    view.size = v;
+  }
+};
+
+function setTool(t: Tool) {
+  view.setTool(t);
+  view.color = styles[styleKey()].color;
+  view.size = styles[styleKey()].size;
+  document.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((b) => b.classList.toggle('active', b.dataset.tool === t));
+  refreshStyleUI();
+}
+document.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((b) => (b.onclick = () => setTool(b.dataset.tool as Tool)));
 
 $('#btn-ruler').onclick = () => {
   view.ruler.setVisible(!view.ruler.visible);
@@ -158,10 +193,14 @@ $('#btn-ruler').onclick = () => {
 $('#btn-undo').onclick = () => view.undo();
 $('#btn-redo').onclick = () => view.redo();
 $('#btn-delete').onclick = () => view.deleteSelected();
-$('#stage').addEventListener('selectionchange', () => ($<HTMLButtonElement>('#btn-delete').disabled = !view.hasSelection));
+$('#stage').addEventListener('selectionchange', () => {
+  $<HTMLButtonElement>('#btn-delete').disabled = !view.hasSelection;
+  refreshStyleUI();
+});
 $('#btn-boards').onclick = () => {
   const d = $('#drawer');
   d.hidden = !d.hidden;
+  placeNearToolbar(d);
   if (!d.hidden) renderList();
 };
 $('#btn-new').onclick = async () => {
@@ -335,7 +374,6 @@ $('#btn-sync').onclick = async () => {
 // ---------- Inicio ----------
 (async () => {
   setTool('pen');
-  setColor(COLORS[0]);
   const boards = await listBoards();
   const last = localStorage.getItem('lastBoard');
   const start = boards.find((b) => b.id === last) ?? boards[0] ?? (await newBoard('Pizarra 1'));

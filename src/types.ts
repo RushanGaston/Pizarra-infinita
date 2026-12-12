@@ -12,6 +12,8 @@ export interface Stroke {
   pen: boolean;
   /** true si es un trazo recto hecho con la regla */
   straight?: boolean;
+  /** true si es un trazo de resaltador (semitransparente, ancho constante) */
+  highlight?: boolean;
 }
 
 export interface ImageItem {
