@@ -1,6 +1,7 @@
 /**
  * Editor de imágenes en pantalla completa:
  *  - 'crop': recorte libre por polígono (tocar para agregar vértices o arrastrar para dibujar a mano alzada).
+ *  - 'rect': recorte rectangular (para quitar márgenes): se arrastran las esquinas o los lados.
  *  - 'perspective': enderezar marcando las 4 esquinas de una hoja (homografía → rectángulo).
  * No modifica el asset original: genera uno nuevo y devuelve su geometría.
  */
@@ -9,7 +10,7 @@ import { canvasToBlob } from './importers';
 import type { ImageItem } from './types';
 
 type P = { x: number; y: number };
-export type EditMode = 'crop' | 'perspective';
+export type EditMode = 'crop' | 'rect' | 'perspective';
 
 /** Resultado: nuevo asset y geometría del ImageItem en coordenadas del lienzo. */
 export type EditResult = Pick<ImageItem, 'asset' | 'x' | 'y' | 'w' | 'h'>;
@@ -26,7 +27,7 @@ export async function editImage(item: ImageItem, mode: EditMode): Promise<EditRe
     const pts = await pickPoints(bmp, mode);
     if (!pts) return null;
     const k = item.w / bmp.width; // unidades del lienzo por px de la imagen
-    if (mode === 'crop') {
+    if (mode === 'crop' || mode === 'rect') {
       const { canvas, x0, y0 } = cropPolygon(bmp, pts);
       const asset = await putAsset(await canvasToBlob(canvas));
       // El recorte queda en el mismo lugar: se desplaza el origen, teniendo en cuenta la rotación.
@@ -61,7 +62,9 @@ function pickPoints(bmp: ImageBitmap, mode: EditMode): Promise<P[] | null> {
     hint.textContent =
       mode === 'crop'
         ? 'Tocá para agregar vértices o arrastrá para recortar a mano alzada. Arrastrá un vértice para moverlo.'
-        : 'Arrastrá las 4 esquinas hasta las puntas de la hoja.';
+        : mode === 'rect'
+          ? 'Arrastrá las esquinas o los lados para quitar los márgenes, o dibujá un rectángulo nuevo.'
+          : 'Arrastrá las 4 esquinas hasta las puntas de la hoja.';
     const btn = (label: string, cls = '') => {
       const b = document.createElement('button');
       b.textContent = label;
@@ -71,7 +74,7 @@ function pickPoints(bmp: ImageBitmap, mode: EditMode): Promise<P[] | null> {
     const bUndo = btn('↶ Quitar punto');
     const bReset = btn('Reiniciar');
     const bCancel = btn('Cancelar');
-    const bOk = btn(mode === 'crop' ? 'Recortar' : 'Enderezar', 'primary');
+    const bOk = btn(mode === 'perspective' ? 'Enderezar' : 'Recortar', 'primary');
     bar.append(hint, ...(mode === 'crop' ? [bUndo] : []), bReset, bCancel, bOk);
     const cv = document.createElement('canvas');
     modal.append(bar, cv);
@@ -80,6 +83,7 @@ function pickPoints(bmp: ImageBitmap, mode: EditMode): Promise<P[] | null> {
 
     const initial = (): P[] => {
       if (mode === 'crop') return [];
+      if (mode === 'rect') return rectPts(0, 0, bmp.width, bmp.height);
       const mx = bmp.width * 0.05;
       const my = bmp.height * 0.05;
       return [
@@ -138,7 +142,18 @@ function pickPoints(bmp: ImageBitmap, mode: EditMode): Promise<P[] | null> {
       if (sp.length <= 40) {
         for (const p of sp) {
           ctx.beginPath();
-          ctx.arc(p.x, p.y, mode === 'perspective' ? 10 : 6, 0, Math.PI * 2);
+          ctx.arc(p.x, p.y, mode === 'crop' ? 6 : 10, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(255,255,255,0.9)';
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+      // Rectangular: manijas en el medio de cada lado.
+      if (mode === 'rect') {
+        for (let i = 0; i < 4; i++) {
+          const a = sp[i], b = sp[(i + 1) % 4];
+          ctx.beginPath();
+          ctx.rect((a.x + b.x) / 2 - 7, (a.y + b.y) / 2 - 7, 14, 14);
           ctx.fillStyle = 'rgba(255,255,255,0.9)';
           ctx.fill();
           ctx.stroke();
@@ -147,6 +162,8 @@ function pickPoints(bmp: ImageBitmap, mode: EditMode): Promise<P[] | null> {
     };
 
     let drag: { pid: number; idx: number } | null = null;
+    // Rectangular: qué bordes mueve el arrastre (x0/x1/y0/y1), o un rectángulo nuevo desde `from`.
+    let rdrag: { pid: number; ex: 'x0' | 'x1' | null; ey: 'y0' | 'y1' | null; from?: P; prev: P[] } | null = null;
     let lasso: { pid: number; last: P; moved: boolean; start: P } | null = null;
     const local = (e: PointerEvent): P => {
       const r = cv.getBoundingClientRect();
@@ -154,9 +171,18 @@ function pickPoints(bmp: ImageBitmap, mode: EditMode): Promise<P[] | null> {
     };
 
     cv.addEventListener('pointerdown', (e) => {
-      if (drag || lasso) return;
+      if (drag || lasso || rdrag) return;
       const p = local(e);
       cv.setPointerCapture(e.pointerId);
+      if (mode === 'rect') {
+        const a = toScr(pts[0]), c = toScr(pts[2]);
+        const inY = p.y > a.y - HANDLE_R && p.y < c.y + HANDLE_R;
+        const inX = p.x > a.x - HANDLE_R && p.x < c.x + HANDLE_R;
+        const ex = !inY ? null : Math.abs(p.x - a.x) <= HANDLE_R ? 'x0' : Math.abs(p.x - c.x) <= HANDLE_R ? 'x1' : null;
+        const ey = !inX ? null : Math.abs(p.y - a.y) <= HANDLE_R ? 'y0' : Math.abs(p.y - c.y) <= HANDLE_R ? 'y1' : null;
+        rdrag = ex || ey ? { pid: e.pointerId, ex, ey, prev: pts } : { pid: e.pointerId, ex: null, ey: null, from: toImg(p), prev: pts };
+        return;
+      }
       let best = -1;
       let bd = HANDLE_R;
       pts.forEach((q, i) => {
@@ -171,7 +197,25 @@ function pickPoints(bmp: ImageBitmap, mode: EditMode): Promise<P[] | null> {
     });
     cv.addEventListener('pointermove', (e) => {
       const p = local(e);
-      if (drag?.pid === e.pointerId) {
+      if (rdrag?.pid === e.pointerId) {
+        const q = toImg(p);
+        let x0 = pts[0].x, y0 = pts[0].y, x1 = pts[2].x, y1 = pts[2].y;
+        if (rdrag.from) {
+          x0 = rdrag.from.x; y0 = rdrag.from.y; x1 = q.x; y1 = q.y;
+        } else {
+          if (rdrag.ex === 'x0') x0 = q.x;
+          if (rdrag.ex === 'x1') x1 = q.x;
+          if (rdrag.ey === 'y0') y0 = q.y;
+          if (rdrag.ey === 'y1') y1 = q.y;
+          // Si un borde cruza al opuesto, pasa a ser el otro.
+          if (x0 > x1 && rdrag.ex) rdrag.ex = rdrag.ex === 'x0' ? 'x1' : 'x0';
+          if (y0 > y1 && rdrag.ey) rdrag.ey = rdrag.ey === 'y0' ? 'y1' : 'y0';
+        }
+        // Bordes en píxeles enteros para que el recorte no deje un borde semitransparente.
+        const R = Math.round;
+        pts = rectPts(R(Math.min(x0, x1)), R(Math.min(y0, y1)), R(Math.max(x0, x1)), R(Math.max(y0, y1)));
+        draw();
+      } else if (drag?.pid === e.pointerId) {
         pts[drag.idx] = toImg(p);
         draw();
       } else if (lasso?.pid === e.pointerId) {
@@ -187,6 +231,12 @@ function pickPoints(bmp: ImageBitmap, mode: EditMode): Promise<P[] | null> {
       }
     });
     const up = (e: PointerEvent) => {
+      if (rdrag?.pid === e.pointerId) {
+        // Un toque sin arrastre o un rectángulo diminuto vuelve al rectángulo anterior.
+        if (pts[2].x - pts[0].x < 2 || pts[2].y - pts[0].y < 2) pts = rdrag.prev;
+        rdrag = null;
+        draw();
+      }
       if (drag?.pid === e.pointerId) drag = null;
       if (lasso?.pid === e.pointerId) {
         if (!lasso.moved) pts.push(toImg(lasso.start)); // toque: agrega un vértice
@@ -233,6 +283,11 @@ function pickPoints(bmp: ImageBitmap, mode: EditMode): Promise<P[] | null> {
 }
 
 // ---------- Recorte por polígono ----------
+
+/** Esquinas de un rectángulo alineado con la imagen: [sup-izq, sup-der, inf-der, inf-izq]. */
+function rectPts(x0: number, y0: number, x1: number, y1: number): P[] {
+  return [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }];
+}
 
 function cropPolygon(bmp: ImageBitmap, pts: P[]) {
   const x0 = Math.floor(Math.max(0, Math.min(...pts.map((p) => p.x))));

@@ -3,7 +3,7 @@ import { getStroke } from 'perfect-freehand';
 import type { Board, ImageItem, Item, Stroke, View } from './types';
 import { Ruler, type Pt } from './ruler';
 import { uid } from './util';
-import { cutStroke, distToSeg, inPolygon, type Box } from './geom';
+import { cutStroke, distToSeg, inPolygon, strokeBox, type Box } from './geom';
 
 export type Tool = 'select' | 'lasso' | 'pen' | 'highlighter' | 'eraser' | 'eraserPartial' | 'pan';
 
@@ -26,12 +26,25 @@ type Mode =
   | { kind: 'lasso'; pid: number; pts: number[]; line: Konva.Line }
   | null;
 
-/** Estado del arrastre de una selección, para las guías de alineación. */
+/** Caja de referencia para las guías; `img` indica si es una imagen (las únicas que cuentan para el espaciado). */
+interface Ref extends Box {
+  img: boolean;
+}
+
+/** Estado del arrastre de una selección, para las guías de alineación y espaciado. */
 interface DragSnap {
   start: Map<Konva.Node, Pt>;
   box: Box;
-  others: Box[];
+  others: Ref[];
   memo: { dx: number; dy: number; sx: number; sy: number } | null;
+}
+
+/** Par de cajas cuyo hueco se marca como "igual"; null = el elemento que se está moviendo. */
+type Pair = [Box | null, Box | null];
+/** Corrección por espaciado equidistante en un eje. */
+interface SpaceSnap {
+  d: number;
+  pairs: Pair[];
 }
 
 const MIN_SCALE = 0.05;
@@ -187,9 +200,17 @@ export class BoardView {
     return this.tool === 'select' || this.tool === 'lasso';
   }
 
+  private item(id: string): Item | undefined {
+    return this.board.items.find((i) => i.id === id);
+  }
+
+  private isLocked(id: string): boolean {
+    return !!this.item(id)?.locked;
+  }
+
   private setDraggable() {
     const d = this.selecting;
-    for (const n of this.nodes.values()) n.draggable(d);
+    for (const [id, n] of this.nodes) n.draggable(d && !this.isLocked(id));
   }
 
   private applyView() {
@@ -241,7 +262,7 @@ export class BoardView {
   }
 
   deleteSelected() {
-    const ids = new Set(this.tr.nodes().map((n) => n.id()));
+    const ids = new Set(this.tr.nodes().map((n) => n.id()).filter((id) => !this.isLocked(id)));
     if (!ids.size) return;
     this.pushUndo();
     this.board.items = this.board.items.filter((i) => !ids.has(i.id));
@@ -253,8 +274,8 @@ export class BoardView {
   get selectedImage(): ImageItem | null {
     const sel = this.tr.nodes();
     if (sel.length !== 1) return null;
-    const it = this.board.items.find((i) => i.id === sel[0].id());
-    return it?.type === 'image' ? it : null;
+    const it = this.item(sel[0].id());
+    return it?.type === 'image' && !it.locked ? it : null;
   }
 
   /** Reemplaza datos de una imagen (p. ej. tras recortarla) como un paso deshacible. */
@@ -277,7 +298,79 @@ export class BoardView {
   get selectedStrokes(): Stroke[] {
     const ids = new Set(this.tr.nodes().map((n) => n.id()));
     if (!ids.size) return [];
-    return this.board.items.filter((i): i is Stroke => i.type === 'stroke' && ids.has(i.id));
+    return this.board.items.filter((i): i is Stroke => i.type === 'stroke' && !i.locked && ids.has(i.id));
+  }
+
+  /** true si hay selección y está toda bloqueada. */
+  get selectionLocked(): boolean {
+    const sel = this.tr.nodes();
+    return sel.length > 0 && sel.every((n) => this.isLocked(n.id()));
+  }
+
+  /** Bloquea la selección (o la desbloquea, si ya está toda bloqueada). */
+  toggleLockSelected() {
+    const sel = this.tr.nodes();
+    if (!sel.length) return;
+    const lock = !this.selectionLocked;
+    this.pushUndo();
+    for (const n of sel) {
+      const it = this.item(n.id());
+      if (!it) continue;
+      if (lock) it.locked = true;
+      else delete it.locked;
+    }
+    this.setDraggable();
+    this.select(sel);
+    this.commit();
+  }
+
+  /** Copia (independiente del tablero) de los elementos seleccionados, en orden de dibujo. */
+  copySelection(): Item[] {
+    const ids = new Set(this.tr.nodes().map((n) => n.id()));
+    return this.board.items.filter((i) => ids.has(i.id)).map((i) => structuredClone(i));
+  }
+
+  /**
+   * Pega elementos copiados con ids nuevos y sin bloqueo. Si el original está a la vista, la copia
+   * se corre `n` pasos en diagonal; si no, se centra en la vista. Devuelve los nodos pegados.
+   */
+  pasteItems(items: Item[], n: number): Konva.Node[] {
+    if (!items.length) return [];
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const it of items) {
+      const b = it.type === 'stroke' ? strokeBox(it) : { x: it.x, y: it.y, width: it.w, height: it.h };
+      x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y);
+      x1 = Math.max(x1, b.x + b.width); y1 = Math.max(y1, b.y + b.height);
+    }
+    const tl = this.toWorld({ x: 0, y: 0 });
+    const br = this.toWorld({ x: this.stage.width(), y: this.stage.height() });
+    const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+    let dx: number, dy: number;
+    if (cx > tl.x && cx < br.x && cy > tl.y && cy < br.y) {
+      dx = dy = (24 * n) / this.view.scale;
+    } else {
+      const c = this.centerWorld();
+      dx = c.x - cx;
+      dy = c.y - cy;
+    }
+    this.pushUndo();
+    const added: Konva.Node[] = [];
+    for (const src of items) {
+      const it = { ...structuredClone(src), id: uid(), x: src.x + dx, y: src.y + dy };
+      delete it.locked;
+      this.board.items.push(it);
+      this.addNode(it);
+      added.push(this.nodes.get(it.id)!);
+    }
+    this.setDraggable();
+    this.content.batchDraw();
+    this.commit();
+    return added;
+  }
+
+  /** Selecciona nodos (p. ej. lo recién pegado). */
+  selectNodes(nodes: Konva.Node[]) {
+    if (this.selecting) this.select(nodes);
   }
 
   /** Cambia color y/o grosor de los trazos seleccionados. Cambios seguidos (p. ej. arrastrar el grosor) son un solo paso de deshacer. */
@@ -328,11 +421,20 @@ export class BoardView {
   }
 
   private select(nodes: Konva.Node[]) {
+    // Si la selección mezcla bloqueados y no bloqueados, se dejan afuera los bloqueados
+    // (p. ej. un lazo sobre apuntes escritos encima de un PDF bloqueado toma solo los apuntes).
+    const free = nodes.filter((n) => !this.isLocked(n.id()));
+    if (free.length) nodes = free;
+    const locked = nodes.length > 0 && !free.length;
     this.tr.nodes(nodes);
     // Redimensionar/rotar solo con una imagen sola; con trazos o varios elementos, solo mover.
-    const single = nodes.length === 1 && nodes[0] instanceof Konva.Image;
+    const single = !locked && nodes.length === 1 && nodes[0] instanceof Konva.Image;
     this.tr.resizeEnabled(single);
     this.tr.rotateEnabled(single);
+    // Bloqueado: marco gris punteado y sin arrastre desde el marco.
+    this.tr.listening(!locked);
+    this.tr.borderStroke(locked ? '#888' : '#2b6fd6');
+    this.tr.borderDash(locked ? [6, 4] : []);
     this.content.batchDraw();
     this.el.dispatchEvent(new CustomEvent('selectionchange'));
   }
@@ -628,12 +730,13 @@ export class BoardView {
     if (!box) return;
     // Referencias: imágenes y trazos medianos/grandes visibles (no la letra manuscrita chica).
     const W = this.stage.width(), H = this.stage.height();
-    const others: Box[] = [];
+    const others: Ref[] = [];
     for (const n of this.nodes.values()) {
       if (start.has(n)) continue;
       const r = n.getClientRect();
       if (r.x > W || r.y > H || r.x + r.width < 0 || r.y + r.height < 0) continue;
-      if (n instanceof Konva.Image || Math.max(r.width, r.height) >= 30) others.push(r);
+      const img = n instanceof Konva.Image;
+      if (img || Math.max(r.width, r.height) >= 30) others.push({ ...r, img });
     }
     const snap: DragSnap = { start, box, others, memo: null };
     this.dragSnap = snap;
@@ -667,8 +770,15 @@ export class BoardView {
         if (Math.abs(d) <= SNAP_PX && (!bestY || Math.abs(d) < Math.abs(bestY.d))) bestY = { d, v, o };
       }
     }
-    const sx = dx + (bestX?.d ?? 0);
-    const sy = dy + (bestY?.d ?? 0);
+    // Espaciado equidistante entre imágenes: gana sobre la alineación si queda más cerca.
+    let spX = this.spacing(b, 'x');
+    let spY = this.spacing(b, 'y');
+    if (spX && bestX && Math.abs(bestX.d) < Math.abs(spX.d)) spX = null;
+    if (spX) bestX = null;
+    if (spY && bestY && Math.abs(bestY.d) < Math.abs(spY.d)) spY = null;
+    if (spY) bestY = null;
+    const sx = dx + (spX?.d ?? bestX?.d ?? 0);
+    const sy = dy + (spY?.d ?? bestY?.d ?? 0);
     s.memo = { dx, dy, sx, sy };
 
     // Dibuja las líneas punteadas sobre la posición ya corregida.
@@ -683,8 +793,75 @@ export class BoardView {
       const x0 = Math.min(fb.x, bestY.o.x) - 12, x1 = Math.max(fb.x + fb.width, bestY.o.x + bestY.o.width) + 12;
       this.guides.add(new Konva.Line({ points: [x0, bestY.v, x1, bestY.v], ...style }));
     }
+    if (spX) this.drawGaps(spX.pairs, fb, 'x');
+    if (spY) this.drawGaps(spY.pairs, fb, 'y');
     this.overlay.batchDraw();
     return { x: sx, y: sy };
+  }
+
+  /**
+   * Busca un desplazamiento en el eje dado que deje al elemento movido a la misma distancia de una
+   * imagen vecina que la que ya hay entre otras dos imágenes de la misma fila/columna, o centrado
+   * entre dos imágenes. Solo cuentan imágenes que se superponen con el movido en el otro eje.
+   */
+  private spacing(b: Box, axis: 'x' | 'y'): SpaceSnap | null {
+    const X = axis === 'x';
+    const lo = (o: Box) => (X ? o.x : o.y);
+    const len = (o: Box) => (X ? o.width : o.height);
+    const hi = (o: Box) => lo(o) + len(o);
+    const clo = (o: Box) => (X ? o.y : o.x);
+    const chi = (o: Box) => clo(o) + (X ? o.height : o.width);
+    const refs = this.dragSnap!.others
+      .filter((o) => o.img && clo(o) < chi(b) && chi(o) > clo(b))
+      .sort((p, q) => lo(p) - lo(q));
+    if (!refs.length) return null;
+    // Huecos entre imágenes vecinas (sin superponerse en este eje).
+    const gaps: { g: number; pair: Pair }[] = [];
+    for (let i = 0; i + 1 < refs.length; i++) {
+      const g = lo(refs[i + 1]) - hi(refs[i]);
+      if (g > 0 && refs.every((o) => hi(o) <= hi(refs[i]) || lo(o) >= lo(refs[i + 1]))) gaps.push({ g, pair: [refs[i], refs[i + 1]] });
+    }
+    // Intervalo libre de otras imágenes.
+    const free = (a: number, c: number) => refs.every((o) => hi(o) <= a + 0.5 || lo(o) >= c - 0.5);
+    const pos = lo(b), size = len(b);
+    let best: SpaceSnap | null = null;
+    const offer = (target: number, pairs: Pair[]) => {
+      const d = target - pos;
+      if (Math.abs(d) <= SNAP_PX && (!best || Math.abs(d) < Math.abs(best.d))) best = { d, pairs };
+    };
+    for (const r of refs) {
+      for (const { g, pair } of gaps) {
+        // A continuación de r (después o antes), con el mismo hueco g.
+        if (free(hi(r), hi(r) + g + size)) offer(hi(r) + g, [pair, [r, null]]);
+        if (free(lo(r) - g - size, lo(r))) offer(lo(r) - g - size, [pair, [null, r]]);
+      }
+    }
+    // Centrado entre dos imágenes vecinas.
+    for (const { g, pair } of gaps) {
+      if (g > size) offer(hi(pair[0]!) + (g - size) / 2, [[pair[0], null], [null, pair[1]]]);
+    }
+    return best;
+  }
+
+  /** Dibuja los huecos iguales como segmentos con topes. `fb`: caja final del elemento movido. */
+  private drawGaps(pairs: Pair[], fb: Box, axis: 'x' | 'y') {
+    const style = { stroke: '#e0368c', strokeWidth: 1, listening: false };
+    for (const [p, q] of pairs) {
+      const a = p ?? fb, c = q ?? fb;
+      if (axis === 'x') {
+        const x0 = a.x + a.width, x1 = c.x;
+        const y = (Math.max(a.y, c.y) + Math.min(a.y + a.height, c.y + c.height)) / 2;
+        this.guides.add(new Konva.Line({ points: [x0, y, x1, y], ...style }));
+        this.guides.add(new Konva.Line({ points: [x0, y - 5, x0, y + 5], ...style }));
+        this.guides.add(new Konva.Line({ points: [x1, y - 5, x1, y + 5], ...style }));
+      } else {
+        const y0 = a.y + a.height, y1 = c.y;
+        const x = (Math.max(a.x, c.x) + Math.min(a.x + a.width, c.x + c.width)) / 2;
+        this.guides.add(new Konva.Line({ points: [x, y0, x, y1], ...style }));
+        this.guides.add(new Konva.Line({ points: [x - 5, y0, x + 5, y0], ...style }));
+        this.guides.add(new Konva.Line({ points: [x - 5, y1, x + 5, y1], ...style }));
+      }
+    }
   }
 
   private endDragSnap() {
@@ -732,7 +909,7 @@ export class BoardView {
       const items = this.board.items;
       for (let i = 0; i < items.length; i++) {
         const it = items[i];
-        if (it.type !== 'stroke') continue;
+        if (it.type !== 'stroke' || it.locked) continue;
         const pieces = cutStroke(it, a, w, r, uid);
         if (!pieces) continue;
         m.changed = true;
@@ -752,7 +929,7 @@ export class BoardView {
     }
     const remove = new Set<string>();
     for (const it of this.board.items) {
-      if (it.type !== 'stroke') continue;
+      if (it.type !== 'stroke' || it.locked) continue;
       const x = w.x - it.x;
       const y = w.y - it.y;
       const tol = r + it.size / 2;
