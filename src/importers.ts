@@ -15,7 +15,7 @@ const PDF_RENDER_SCALE = 2;
 /** Ancho máximo inicial de una foto en unidades del lienzo. */
 const PHOTO_MAX_W = 800;
 
-async function canvasToBlob(c: HTMLCanvasElement): Promise<Blob> {
+export async function canvasToBlob(c: HTMLCanvasElement): Promise<Blob> {
   const webp = await new Promise<Blob | null>((r) => c.toBlob(r, 'image/webp', 0.9));
   if (webp && webp.type === 'image/webp') return webp;
   return new Promise<Blob>((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('toBlob falló'))), 'image/png'));

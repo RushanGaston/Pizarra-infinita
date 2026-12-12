@@ -216,11 +216,11 @@ export class BoardView {
     return this.toWorld({ x: this.stage.width() / 2, y: this.stage.height() / 2 });
   }
 
-  /** Agrega imágenes (p. ej. páginas de un PDF) en columna, a partir del centro de la vista. */
-  addImages(list: { asset: string; w: number; h: number }[]) {
+  /** Agrega imágenes (p. ej. páginas de un PDF) en columna, centradas en `at` (pantalla) o en el centro de la vista. */
+  addImages(list: { asset: string; w: number; h: number }[], at?: Pt) {
     if (!list.length) return;
     this.pushUndo();
-    const c = this.centerWorld();
+    const c = at ? this.toWorld(at) : this.centerWorld();
     let y = c.y - list[0].h / 2;
     const added: Konva.Node[] = [];
     for (const it of list) {
@@ -242,6 +242,26 @@ export class BoardView {
     this.board.items = this.board.items.filter((i) => !ids.has(i.id));
     this.renderAll();
     this.commit();
+  }
+
+  /** La imagen seleccionada, si la selección es exactamente una imagen. */
+  get selectedImage(): ImageItem | null {
+    const sel = this.tr.nodes();
+    if (sel.length !== 1) return null;
+    const it = this.board.items.find((i) => i.id === sel[0].id());
+    return it?.type === 'image' ? it : null;
+  }
+
+  /** Reemplaza datos de una imagen (p. ej. tras recortarla) como un paso deshacible. */
+  updateImage(id: string, patch: Partial<Omit<ImageItem, 'id' | 'type'>>) {
+    const it = this.board.items.find((i) => i.id === id);
+    if (it?.type !== 'image') return;
+    this.pushUndo();
+    Object.assign(it, patch);
+    this.renderAll();
+    this.commit();
+    const n = this.nodes.get(id);
+    if (n && this.tool === 'select') this.select([n]);
   }
 
   get hasSelection() {
@@ -346,9 +366,13 @@ export class BoardView {
     if (e.pointerType === 'touch' && this.penActive()) return;
     if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
     this.pointers.set(e.pointerId, { ...p, type: e.pointerType });
-    try {
-      this.el.setPointerCapture(e.pointerId);
-    } catch { /* puede fallar si el puntero ya se soltó */ }
+    // Sobre un elemento con Seleccionar no se captura el puntero: si no, Konva no recibe el pointerup y no dispara 'click'/'tap'.
+    const onItem = this.tool === 'select' && this.stage.getIntersection(p)?.getLayer() === this.content;
+    if (!onItem) {
+      try {
+        this.el.setPointerCapture(e.pointerId);
+      } catch { /* puede fallar si el puntero ya se soltó */ }
+    }
 
     // Si llega el lápiz mientras un dedo paneaba, el lápiz tiene prioridad.
     if (e.pointerType === 'pen' && this.mode && (this.mode.kind === 'pan' || this.mode.kind === 'pinch')) this.mode = null;
