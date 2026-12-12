@@ -95,6 +95,12 @@ export class BoardView {
   private dragSnap: DragSnap | null = null;
   private cancelingGesture = false;
   private guides = new Konva.Group({ listening: false });
+  /** Toque en curso con el dedo (o clic con ✋) que puede terminar seleccionando una imagen. */
+  private tap: { pid: number; id: string | null; p: Pt; t: number } | null = null;
+  /** Último toque sobre una imagen, para detectar el doble toque. */
+  private lastTap: { id: string; t: number } | null = null;
+  /** true si la selección actual está bloqueada. */
+  private selLocked = false;
 
   constructor(private el: HTMLDivElement, private loadImage: (asset: string) => Promise<CanvasImageSource | null>) {
     this.stage = new Konva.Stage({ container: el, width: el.clientWidth, height: el.clientHeight });
@@ -115,6 +121,8 @@ export class BoardView {
 
     new ResizeObserver(() => this.stage.size({ width: el.clientWidth, height: el.clientHeight })).observe(el);
 
+    // En fase de captura (antes que Konva): decide si el dedo puede arrastrar/redimensionar la selección.
+    el.addEventListener('pointerdown', (e) => this.gate(e), true);
     el.addEventListener('pointerdown', (e) => this.down(e));
     el.addEventListener('pointermove', (e) => this.move(e));
     el.addEventListener('pointerup', (e) => this.up(e));
@@ -130,6 +138,12 @@ export class BoardView {
       const sel = this.tr.nodes();
       const additive = (e.evt as MouseEvent).shiftKey;
       this.select(additive ? (sel.includes(node) ? sel.filter((n) => n !== node) : [...sel, node]) : [node]);
+    });
+    // Doble clic/toque sobre una imagen (herramientas de selección): recorte rectangular.
+    this.content.on('dblclick dbltap', (e) => {
+      if (!this.selecting) return;
+      const node = e.target;
+      if (node instanceof Konva.Image && this.nodes.get(node.id()) === node) this.imageDouble(node);
     });
     // El Transformer emite transformstart/transformend sin propagarlos a la capa: hay que escucharlos en él.
     this.tr.on('transformstart', () => this.pushUndo());
@@ -433,6 +447,7 @@ export class BoardView {
     const free = nodes.filter((n) => !this.isLocked(n.id()));
     if (free.length) nodes = free;
     const locked = nodes.length > 0 && !free.length;
+    this.selLocked = locked;
     this.tr.nodes(nodes);
     // Redimensionar/rotar solo con una imagen sola; con trazos o varios elementos, solo mover.
     const single = !locked && nodes.length === 1 && nodes[0] instanceof Konva.Image;
@@ -509,8 +524,10 @@ export class BoardView {
     if (e.pointerType === 'touch' && this.penActive()) return;
     if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
     this.pointers.set(e.pointerId, { ...p, type: e.pointerType });
+    const quick = this.quick(e);
+    const onSel = quick && this.onSelection(p);
     // Sobre un elemento con Seleccionar no se captura el puntero: si no, Konva no recibe el pointerup y no dispara 'click'/'tap'.
-    const onItem = this.selecting && this.stage.getIntersection(p)?.getLayer() === this.content;
+    const onItem = onSel || (this.selecting && this.stage.getIntersection(p)?.getLayer() === this.content);
     if (!onItem) {
       try {
         this.el.setPointerCapture(e.pointerId);
@@ -532,6 +549,7 @@ export class BoardView {
           ang0: this.ruler.angle, c0: { x: this.ruler.cx, y: this.ruler.cy },
         };
       } else {
+        this.tap = null;
         this.cancelDraw();
         this.cancelGesture();
         this.mode = { kind: 'pinch', ids: [ida, idb], d0: Math.hypot(b.x - a.x, b.y - a.y), m0, v0: { ...this.view } };
@@ -543,6 +561,11 @@ export class BoardView {
     const hit = this.ruler.hit(p);
     if (hit === 'rotate' && e.pointerType !== 'touch') return void (this.mode = { kind: 'rulerRotate', pid: e.pointerId });
     if (hit) return void (this.mode = { kind: 'ruler', pid: e.pointerId, last: p });
+
+    if (quick) {
+      this.tap = { pid: e.pointerId, id: this.imageAt(p)?.id() ?? null, p, t: Date.now() };
+      if (onSel) return; // Konva mueve o redimensiona la imagen seleccionada
+    }
 
     if (this.selecting) {
       const target = this.stage.getIntersection(p);
@@ -673,6 +696,12 @@ export class BoardView {
   private up(e: PointerEvent) {
     if (!this.pointers.has(e.pointerId)) return;
     this.pointers.delete(e.pointerId);
+    const tap = this.tap?.pid === e.pointerId ? this.tap : null;
+    if (tap) {
+      this.tap = null;
+      const p = this.screenPt(e);
+      if (e.type === 'pointerup' && Date.now() - tap.t < 400 && Math.hypot(p.x - tap.p.x, p.y - tap.p.y) < 10) this.quickTap(tap.id);
+    }
     const m = this.mode;
     if (!m) return;
     if ('ids' in m) {
@@ -719,6 +748,64 @@ export class BoardView {
       this.overlay.batchDraw();
       this.select(this.lassoHits(m.pts));
     }
+  }
+
+  /** Toque con el dedo (o clic con ✋) en una herramienta que no es de selección. */
+  private quick(e: PointerEvent): boolean {
+    if (this.selecting) return false;
+    if (e.pointerType === 'touch') return !this.penActive();
+    return e.pointerType === 'mouse' && e.button === 0 && this.tool === 'pan';
+  }
+
+  /** Antes que Konva: el dedo puede arrastrar/redimensionar la selección; el lápiz no (escribe encima). */
+  private gate(e: PointerEvent) {
+    if (this.selecting || !this.tr.nodes().length) return;
+    const q = this.quick(e);
+    this.tr.listening(q && !this.selLocked);
+    for (const n of this.tr.nodes()) n.draggable(q && !this.isLocked(n.id()));
+  }
+
+  /** true si el punto (pantalla) cae sobre la selección actual o sus manijas. */
+  private onSelection(p: Pt): boolean {
+    const sel = this.tr.nodes();
+    if (!sel.length) return false;
+    for (let s: Konva.Node | null = this.stage.getIntersection(p); s; s = s.getParent()) {
+      if (s === this.tr || sel.includes(s)) return true;
+    }
+    return false;
+  }
+
+  /** Imagen de más arriba bajo el punto (pantalla), aunque tenga trazos encima. */
+  private imageAt(p: Pt): Konva.Image | null {
+    const imgs = this.imagesG.getChildren();
+    for (let i = imgs.length - 1; i >= 0; i--) {
+      const n = imgs[i] as Konva.Image;
+      const q = n.getAbsoluteTransform().copy().invert().point(p);
+      if (q.x >= 0 && q.y >= 0 && q.x <= n.width() * n.scaleX() && q.y <= n.height() * n.scaleY()) return n;
+    }
+    return null;
+  }
+
+  /** Toque: selecciona la imagen tocada (dos toques seguidos: recorte), o suelta la selección si se tocó afuera. */
+  private quickTap(id: string | null) {
+    const n = id ? this.nodes.get(id) : null;
+    const now = Date.now();
+    if (n instanceof Konva.Image && this.lastTap?.id === n.id() && now - this.lastTap.t < 450) {
+      this.lastTap = null;
+      this.imageDouble(n);
+    } else if (n) {
+      this.select([n]);
+      this.lastTap = { id: n.id(), t: now };
+    } else {
+      this.lastTap = null;
+      if (this.tr.nodes().length) this.select([]);
+    }
+  }
+
+  /** Doble toque/clic sobre una imagen: la selecciona y avisa para abrir el recorte rectangular. */
+  private imageDouble(img: Konva.Image) {
+    this.select([img]);
+    if (!this.isLocked(img.id())) this.el.dispatchEvent(new CustomEvent('imagedouble'));
   }
 
   /** Elementos dentro del lazo (polígono en px de pantalla). */
